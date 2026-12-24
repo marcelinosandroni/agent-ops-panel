@@ -1,0 +1,28 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# segredos e config local
+.env
+.env.*
+!.env.example
+
+# dados/estado/logs locais (nunca commitar dados reais)
+state/
+db/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+painel-state.json
+painel-queue.jsonl
+painel.html
+
+# editores / SO
+.DS_Store
+*.swp
+.idea/
+.vscode/
