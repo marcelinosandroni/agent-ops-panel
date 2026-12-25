@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "updated": "2026-01-01T12:00:00-03:00",
+  "projects": [
+    {
+      "slug": "aurora-web",
+      "name": "Aurora Web",
+      "tenant": "tenant-aurora",
+      "icon": "🌱",
+      "one_liner": "Portal fictício de demonstração — dados 100% sintéticos.",
+      "status": {"label": "em andamento", "tone": "wip"},
+      "links": [
+        {"label": "docs (exemplo)", "url": "https://example.com/aurora/docs"},
+        {"label": "staging (exemplo)", "url": "https://staging.example.com/aurora"}
+      ],
+      "entregue": [
+        "layout base da home fictícia",
+        "fluxo de login de demonstração",
+        "testes de fumaça do cadastro"
+      ],
+      "prints": [],
+      "next": [
+        "upload de avatar no perfil (em dev)",
+        "revisar textos de exemplo da landing"
+      ],
+      "recos": [
+        {
+          "id": "reco-aurora-1",
+          "short": "R-1",
+          "texto": "Adicionar teste de fumaça no fluxo de login fictício.",
+          "prioridade": "alta",
+          "tenant": "tenant-aurora",
+          "state": "pending"
+        }
+      ],
+      "fato": "último deploy de demonstração passou nos testes"
+    },
+    {
+      "slug": "borboleta-api",
+      "name": "Borboleta API",
+      "tenant": "tenant-borboleta",
+      "icon": "🦋",
+      "one_liner": "API sintética de pedidos e relatórios usada só em exemplos.",
+      "status": {"label": "atenção", "tone": "warn"},
+      "links": [
+        {"label": "openapi (exemplo)", "url": "https://example.com/borboleta/openapi.json"}
+      ],
+      "entregue": [
+        "endpoint /pedidos (mock)",
+        "paginação no endpoint /produtos (mock)"
+      ],
+      "prints": [],
+      "next": [
+        "desbloquear integração com gateway de pagamento de exemplo",
+        "gerar relatório de vendas fictício"
+      ],
+      "recos": [],
+      "fato": "um card blocked aguardando credencial de exemplo"
+    },
+    {
+      "slug": "cometa-bot",
+      "name": "Cometa Bot",
+      "tenant": "tenant-cometa",
+      "icon": "☄️",
+      "one_liner": "Bot de exemplo que responde comandos de demonstração.",
+      "status": {"label": "no ar", "tone": "ok"},
+      "links": [],
+      "entregue": [
+        "comando /ping de exemplo",
+        "respostas padrão de demonstração"
+      ],
+      "prints": [],
+      "next": [
+        "webhook de exemplo para notificações"
+      ],
+      "recos": [],
+      "fato": "sem pendências no exemplo"
+    }
+  ],
+  "card_changelogs": {},
+  "promotions": [],
+  "validate_urls": [],
+  "blocked_refines": []
+}

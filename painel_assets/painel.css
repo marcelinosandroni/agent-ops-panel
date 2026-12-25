@@ -625,3 +625,32 @@
     *,*::before,*::after{animation-duration:.001ms !important; animation-iteration-count:1 !important;
       transition-duration:.001ms !important; scroll-behavior:auto !important}
   }
+
+  /* ── Agentes (ingest genérico de agentes externos) ── */
+  .agents{list-style:none; margin:0; padding:0}
+  .ag-row{padding:8px 0; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:5px}
+  .ag-row:last-child{border-bottom:0; padding-bottom:2px}
+  .ag-top{display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; min-width:0}
+  .ag-chip{font-size:9.5px; font-weight:700; letter-spacing:.05em; text-transform:uppercase;
+    color:var(--lime); border:1px solid rgba(186,243,54,.28); border-radius:999px; padding:1px 7px;
+    white-space:nowrap}
+  .ag-title{flex:1 1 180px; min-width:0; font-size:12.5px; color:var(--text); overflow-wrap:anywhere}
+  .ag-meta{font-size:10px; color:var(--muted); white-space:nowrap}
+  .ag-link{margin-left:auto; font-size:10.5px; color:var(--lime); white-space:nowrap; text-decoration:none}
+  .ag-link:hover,.ag-link:focus-visible{text-decoration:underline}
+  .ag-bar{height:3px; border-radius:999px; background:var(--line); overflow:hidden}
+  .ag-bar .fill{display:block; height:100%; border-radius:999px; background:var(--mint)}
+  .ag-bar .fill.warn{background:var(--warn)}
+  .ag-bar .fill.crit{background:var(--crit)}
+  .ag-bar.indet .fill{width:38%; background:linear-gradient(90deg, transparent, var(--lime), transparent);
+    animation:agindet 1.4s ease-in-out infinite}
+  @keyframes agindet{0%{transform:translateX(-100%)} 100%{transform:translateX(300%)}}
+  .ag-note{font-size:11px; color:var(--muted); overflow-wrap:anywhere}
+  .ag-done{margin-top:10px; border-top:1px solid var(--line); padding-top:8px}
+  .ag-done > summary{list-style:none; cursor:pointer; display:flex; align-items:center; gap:6px;
+    font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--muted)}
+  .ag-done > summary::-webkit-details-marker{display:none}
+  .ag-done > summary::before{content:"▸"; font-size:9px; color:var(--dim)}
+  .ag-done[open] > summary::before{content:"▾"}
+  .ag-done > summary:hover,.ag-done > summary:focus-visible{color:var(--text)}
+  .agents-sec .card-head .pill{margin-left:0}

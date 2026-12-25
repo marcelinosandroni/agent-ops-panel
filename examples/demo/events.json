@@ -1,0 +1,67 @@
+{
+  "_comment": "Eventos sintéticos de exemplo do modo demo (formato do store external_agents.json, mas com updated_ago_s relativo a agora; o server converte em updated_at ao iniciar).",
+  "events": [
+    {
+      "agent": "claude-code",
+      "task_id": "demo-web#42",
+      "title": "Implementar upload de avatar no perfil",
+      "status": "running",
+      "progress": 62,
+      "note": "escrevendo testes do componente de upload",
+      "url": "https://example.com/demo-web/pull/42",
+      "updated_ago_s": 45
+    },
+    {
+      "agent": "codex",
+      "task_id": "demo-api/T-118",
+      "title": "Relatório de vendas fictício",
+      "status": "waiting",
+      "note": "na fila atrás do job de exportação",
+      "updated_ago_s": 180
+    },
+    {
+      "agent": "opencode",
+      "task_id": "demo-api/T-121",
+      "title": "Integração com gateway de pagamento de exemplo",
+      "status": "blocked",
+      "note": "falta credencial de sandbox",
+      "url": "https://example.com/demo-api/issues/121",
+      "updated_ago_s": 600
+    },
+    {
+      "agent": "hermes",
+      "task_id": "demo-bot/T-7",
+      "title": "Revisar respostas do comando /ping",
+      "status": "needs_input",
+      "progress": 80,
+      "note": "confirmar o texto padrão de resposta",
+      "updated_ago_s": 900
+    },
+    {
+      "agent": "claude-code",
+      "task_id": "demo-web#38",
+      "title": "Fluxo de login de demonstração",
+      "status": "done",
+      "progress": 100,
+      "note": "mergeado e testes verdes",
+      "url": "https://example.com/demo-web/pull/38",
+      "updated_ago_s": 3600
+    },
+    {
+      "agent": "codex",
+      "task_id": "demo-api/T-110",
+      "title": "Endpoint /pedidos (mock)",
+      "status": "done",
+      "progress": 100,
+      "updated_ago_s": 7200
+    },
+    {
+      "agent": "opencode",
+      "task_id": "demo-bot/T-3",
+      "title": "Comando /ping de exemplo",
+      "status": "done",
+      "note": "respondendo em 12ms",
+      "updated_ago_s": 10800
+    }
+  ]
+}

@@ -69,6 +69,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -113,6 +114,25 @@ PAINEL_STATE = os.path.expanduser(
          default=os.path.join(HERMES_HOME, "shared", "painel-state.json")))
 PAINEL_QUEUE = os.path.expanduser(
     _env("PAINEL_QUEUE", default=os.path.join(HERMES_HOME, "shared", "painel-queue.jsonl")))
+# Store de eventos de agentes externos (Hermes, OpenCode, Claude Code, Codex, ...):
+# JSON com escrita atômica + lock, upsert por (agent, task_id), prune > PANEL_AGENTS_TTL.
+AGENTS_FILE = os.path.expanduser(
+    _env("PANEL_AGENTS_FILE", default=os.path.join(HERMES_HOME, "external_agents.json")))
+try:
+    AGENTS_TTL = int(str(_env("PANEL_AGENTS_TTL", default="86400")).strip() or "86400")
+except ValueError:
+    AGENTS_TTL = 24 * 3600
+if AGENTS_TTL <= 0:
+    AGENTS_TTL = 24 * 3600
+AGENTS_MAX_BYTES = 16384      # teto do corpo do POST /api/agents/events
+AGENTS_MAX_ENTRIES = 200      # teto de eventos guardados (descarta os mais antigos)
+AGENTS_STATUSES = ("running", "done", "blocked", "needs_input", "waiting")
+AGENTS_DONE_SHOWN = 5         # done recentes visíveis no bloco colapsado
+AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@+\- ]{0,39}$")
+AGENT_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:#@/\-]{0,79}$")
+# Modo demo: dados sintéticos de examples/demo/ quando os dados do Hermes não existem.
+DEMO_MODE = str(_env("PANEL_DEMO", default="")).strip().lower() not in ("", "0", "false", "no", "off")
+DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples", "demo")
 ENV_FILE = os.path.expanduser(
     _env("PAINEL_ENV_FILE", default=os.path.join(HERMES_HOME, ".env")))
 PANEL_HOST = _env("PANEL_HOST", "PAINEL_BIND", default="127.0.0.1")
@@ -379,7 +399,7 @@ def read_state():
         except Exception:  # noqa: BLE001
             pass
     try:
-        state["subagents"] = read_subagents()
+        state["subagents"] = [] if DEMO_MODE else read_subagents()
     except Exception:  # noqa: BLE001
         state["subagents"] = []
     return state
@@ -411,6 +431,379 @@ def _tenant_counts(counts, tenant):
         "review": c.get("review", 0), "triage": c.get("triage", 0),
         "total": sum(c.values()),
     }
+
+
+# ───────────────────────── agentes externos (ingest genérico) ─────────────────────────
+#
+# Qualquer agente (Hermes, OpenCode, Claude Code, Codex, script próprio) reporta
+# progresso via POST /api/agents/events {agent, task_id, title, status, progress?,
+# note?, url?, updated_at?}. O store é um JSON em PANEL_DATA_DIR
+# (`external_agents.json`) com escrita atômica e lock; upsert pela chave
+# (agent, task_id); entradas com updated_at mais velho que PANEL_AGENTS_TTL
+# (default 24h) são podadas. O painel renderiza a seção "Agentes" só quando há
+# eventos.
+
+_AGENTS_LOCK = threading.Lock()
+
+
+def agents_path():
+    """Caminho atual do store de agentes (respeita AGENTS_FILE em runtime)."""
+    return AGENTS_FILE
+
+
+def _agents_acquire():
+    """Lock thread + flock de processo (o POST pode vir de outro processo)."""
+    _AGENTS_LOCK.acquire()
+    fh = None
+    try:
+        lock_path = AGENTS_FILE + ".lock"
+        parent = os.path.dirname(lock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fh = open(lock_path, "a+")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        fh = None
+    return fh
+
+
+def _agents_release(fh):
+    try:
+        if fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+    finally:
+        _AGENTS_LOCK.release()
+
+
+def _agent_ts(ev):
+    dt = _parse_iso((ev or {}).get("updated_at")) if isinstance(ev, dict) else None
+    return dt.timestamp() if dt is not None else None
+
+
+def validate_agent_event(payload, now=None):
+    """Valida/normaliza um evento de agente. Devolve (evento, None) ou (None, erro)."""
+    if not isinstance(payload, dict):
+        return None, "corpo deve ser um objeto JSON"
+    agent = payload.get("agent")
+    if not isinstance(agent, str) or not AGENT_NAME_RE.match(agent.strip()):
+        return None, "agent inválido (1-40 chars: letras, números, . _ - : @ + espaço)"
+    task_id = payload.get("task_id")
+    if not isinstance(task_id, str) or not AGENT_TASK_RE.match(task_id.strip()):
+        return None, "task_id inválido (1-80 chars: letras, números, . _ : # @ / -)"
+    status = payload.get("status")
+    if not isinstance(status, str) or status.strip().lower() not in AGENTS_STATUSES:
+        return None, "status inválido (use %s)" % "|".join(AGENTS_STATUSES)
+    title = payload.get("title")
+    if title is None:
+        title = task_id.strip()
+    if not isinstance(title, str):
+        return None, "title deve ser texto"
+    title = " ".join(title.split())
+    if not title:
+        return None, "title não pode ser vazio"
+    if len(title) > 200:
+        return None, "title excede 200 chars"
+    note = payload.get("note")
+    if note is not None:
+        if not isinstance(note, str):
+            return None, "note deve ser texto"
+        note = " ".join(note.split())
+        if len(note) > 500:
+            return None, "note excede 500 chars"
+    progress = payload.get("progress")
+    if progress is not None:
+        if isinstance(progress, bool) or not isinstance(progress, (int, float)):
+            return None, "progress deve ser número 0-100"
+        try:
+            pfloat = float(progress)
+        except (TypeError, ValueError):
+            return None, "progress deve ser número 0-100"
+        if pfloat != pfloat or pfloat < 0 or pfloat > 100:  # NaN ou fora da faixa
+            return None, "progress fora de 0-100"
+        progress = int(round(pfloat))
+    url = payload.get("url")
+    if url is not None:
+        if not isinstance(url, str):
+            return None, "url deve ser texto"
+        url = url.strip()
+        if len(url) > 500:
+            return None, "url excede 500 chars"
+        if url and not (url.startswith("http://") or url.startswith("https://")):
+            return None, "url deve começar com http:// ou https://"
+    upd_raw = payload.get("updated_at")
+    if upd_raw in (None, ""):
+        upd = now or datetime.now(BRT)
+    else:
+        upd = _parse_iso(upd_raw)
+        if upd is None:
+            return None, "updated_at inválido (esperado ISO 8601)"
+    ev = {"agent": agent.strip(), "task_id": task_id.strip(), "title": title,
+          "status": status.strip().lower(),
+          "updated_at": upd.isoformat(timespec="seconds")}
+    if progress is not None:
+        ev["progress"] = progress
+    if note:
+        ev["note"] = note
+    if url:
+        ev["url"] = url
+    return ev, None
+
+
+def _prune_agents(events, now_ts=None):
+    """Descarta inválidos/expirados (> AGENTS_TTL), ordena por updated_at desc e limita o total."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    keep = []
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        ts = _agent_ts(ev)
+        if ts is None or (now_ts - ts) > AGENTS_TTL:
+            continue
+        keep.append(ev)
+    keep.sort(key=lambda e: (_agent_ts(e) or 0), reverse=True)
+    if len(keep) > AGENTS_MAX_ENTRIES:
+        keep = keep[:AGENTS_MAX_ENTRIES]
+    return keep
+
+
+def _read_agents_raw():
+    try:
+        with open(AGENTS_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, dict):
+        evs = data.get("events")
+    elif isinstance(data, list):
+        evs = data
+    else:
+        evs = []
+    return [e for e in (evs or []) if isinstance(e, dict)]
+
+
+def read_agents(now_ts=None):
+    """Eventos atuais dos agentes externos (já com prune), mais recentes primeiro."""
+    fh = _agents_acquire()
+    try:
+        return _prune_agents(_read_agents_raw(), now_ts)
+    finally:
+        _agents_release(fh)
+
+
+def _write_agents_atomic(events):
+    parent = os.path.dirname(AGENTS_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = "%s.tmp.%d.%d" % (AGENTS_FILE, os.getpid(), threading.get_ident())
+    payload = {"version": 1,
+               "updated": datetime.now(BRT).isoformat(timespec="seconds"),
+               "events": list(events or [])}
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, AGENTS_FILE)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def upsert_agent_event(payload, now=None):
+    """Valida + upsert por (agent, task_id). Devolve (evento, None) ou (None, erro)."""
+    ev, err = validate_agent_event(payload, now=now)
+    if err:
+        return None, err
+    now_ts = time.time()
+    ts = _agent_ts(ev)
+    if ts is None or (now_ts - ts) > AGENTS_TTL:
+        return None, "updated_at expirado (janela de %d s)" % AGENTS_TTL
+    fh = _agents_acquire()
+    try:
+        events = _prune_agents(_read_agents_raw(), now_ts)
+        key = (ev["agent"], ev["task_id"])
+        kept = [e for e in events if (e.get("agent"), e.get("task_id")) != key]
+        kept.append(ev)
+        kept = _prune_agents(kept, now_ts)
+        _write_agents_atomic(kept)
+    finally:
+        _agents_release(fh)
+    return ev, None
+
+
+# ───────────────────────── modo demo (PANEL_DEMO=1) ─────────────────────────
+
+_DEMO_SCHEMA = """
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT, assignee TEXT,
+  status TEXT NOT NULL, priority INTEGER DEFAULT 0, created_by TEXT,
+  created_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER,
+  workspace_kind TEXT NOT NULL DEFAULT 'scratch', workspace_path TEXT,
+  tenant TEXT, result TEXT, idempotency_key TEXT, max_runtime_seconds INTEGER,
+  last_heartbeat_at INTEGER, current_run_id INTEGER, block_kind TEXT,
+  block_recurrences INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE task_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, profile TEXT,
+  status TEXT NOT NULL, worker_pid INTEGER, max_runtime_seconds INTEGER,
+  last_heartbeat_at INTEGER, started_at INTEGER NOT NULL, ended_at INTEGER,
+  outcome TEXT, summary TEXT, metadata TEXT, error TEXT);
+CREATE TABLE task_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, author TEXT NOT NULL,
+  body TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE task_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id INTEGER,
+  kind TEXT NOT NULL, payload TEXT, created_at INTEGER NOT NULL);
+"""
+
+
+def _demo_runtime_dir():
+    return os.environ.get("PANEL_DEMO_DIR") or os.path.join(
+        tempfile.gettempdir(), "agent-ops-panel-demo")
+
+
+def _demo_row(row, now_ts):
+    """Converte sufixos `*_ago_s` (segundos atrás) em timestamps epoch absolutos."""
+    out = {}
+    for k, v in (row or {}).items():
+        if k.endswith("_ago_s"):
+            try:
+                out[k[: -len("_ago_s")]] = int(now_ts - float(v))
+            except (TypeError, ValueError):
+                continue
+        else:
+            out[k] = v
+    return out
+
+
+def demo_events(now_ts=None):
+    """Eventos sintéticos de examples/demo/events.json com updated_at relativo a agora."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    path = os.path.join(DEMO_DIR, "events.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    evs = data.get("events") if isinstance(data, dict) else data
+    out = []
+    for e in evs or []:
+        if not isinstance(e, dict):
+            continue
+        row = dict(e)
+        ago = row.pop("updated_ago_s", None)
+        if ago is not None:
+            try:
+                row["updated_at"] = datetime.fromtimestamp(
+                    now_ts - float(ago), BRT).isoformat(timespec="seconds")
+            except (TypeError, ValueError, OverflowError):
+                continue
+        out.append(row)
+    return out
+
+
+def materialize_demo_kanban(runtime_dir=None, now_ts=None):
+    """Cria um kanban.db sintético (sqlite) a partir de examples/demo/kanban.json."""
+    runtime_dir = runtime_dir or _demo_runtime_dir()
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    src = os.path.join(DEMO_DIR, "kanban.json")
+    try:
+        with open(src, encoding="utf-8") as fh:
+            fixture = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    try:
+        os.makedirs(runtime_dir, exist_ok=True)
+        db_path = os.path.join(runtime_dir, "kanban.db")
+        tmp = "%s.tmp.%d" % (db_path, os.getpid())
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        con = sqlite3.connect(tmp)
+        try:
+            con.executescript(_DEMO_SCHEMA)
+            for table in ("tasks", "task_runs", "task_comments", "task_events"):
+                for raw in fixture.get(table) or []:
+                    if not isinstance(raw, dict):
+                        continue
+                    row = _demo_row(raw, now_ts)
+                    cols = list(row.keys())
+                    con.execute(
+                        "INSERT INTO %s (%s) VALUES (%s)" % (
+                            table, ", ".join(cols), ", ".join("?" * len(cols))),
+                        [row[c] for c in cols])
+            con.commit()
+        finally:
+            con.close()
+        os.replace(tmp, db_path)
+        return db_path
+    except (OSError, sqlite3.Error) as exc:
+        sys.stderr.write("[painel] demo: falha ao materializar kanban: %s\n" % exc)
+        return None
+
+
+def apply_demo_defaults():
+    """PANEL_DEMO=1: usa SEMPRE os dados sintéticos de examples/demo/.
+
+    Nada real do Hermes/Kanban é lido (os dados vão para um diretório de runtime),
+    então o demo funciona em qualquer máquina, inclusive numa que já tem Hermes.
+    Devolve a lista de fontes demo aplicadas ("state", "kanban", "agents").
+    """
+    global KANBAN_DB, PAINEL_STATE, AGENTS_FILE
+    if not DEMO_MODE:
+        return []
+    applied = []
+    runtime = _demo_runtime_dir()
+    demo_state_src = os.path.join(DEMO_DIR, "state.json")
+    demo_events_src = os.path.join(DEMO_DIR, "events.json")
+    try:
+        os.makedirs(runtime, exist_ok=True)
+        if os.path.exists(demo_state_src):
+            dst = os.path.join(runtime, "state.json")
+            shutil.copyfile(demo_state_src, dst)
+            PAINEL_STATE = dst
+            applied.append("state")
+    except OSError as exc:
+        sys.stderr.write("[painel] demo: state não aplicado: %s\n" % exc)
+    if os.path.exists(os.path.join(DEMO_DIR, "kanban.json")):
+        db_path = materialize_demo_kanban(runtime)
+        if db_path:
+            KANBAN_DB = db_path
+            applied.append("kanban")
+    if os.path.exists(demo_events_src):
+        try:
+            dst = os.path.join(runtime, "external_agents.json")
+            evs = [e for e in demo_events() if validate_agent_event(e)[1] is None]
+            _write_agents_atomic_to(dst, evs)
+            AGENTS_FILE = dst
+            applied.append("agents")
+        except OSError as exc:
+            sys.stderr.write("[painel] demo: events não aplicados: %s\n" % exc)
+    return applied
+
+
+def _write_agents_atomic_to(path, events):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    payload = {"version": 1,
+               "updated": datetime.now(BRT).isoformat(timespec="seconds"),
+               "events": list(events or [])}
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
 
 
 # ───────────────────────── CLI (comment + unblock + create) ─────────────────────────
@@ -1862,11 +2255,16 @@ def render_page(base="/painel/", flash=None, err=None, notice=None):
                 data, raw = data2, raw
         state = read_state()
         ver = _version_for(raw, state)
-        quota = cached("quota", QUOTA_TTL, fetch_quota)
-        health = cached("health", HEALTH_TTL, fetch_health)
+        quota = None if DEMO_MODE else cached("quota", QUOTA_TTL, fetch_quota)
+        health = [] if DEMO_MODE else cached("health", HEALTH_TTL, fetch_health)
         hw = read_hardware()
+        try:
+            agents = read_agents()
+        except Exception:  # noqa: BLE001 — store de agentes nunca derruba a página
+            agents = []
         now = datetime.now(BRT)
-        return build_page(data, state, quota, hw, health, ver, base, flash, err, now, notice=notice), ver
+        return build_page(data, state, quota, hw, health, ver, base, flash, err, now,
+                          notice=notice, agents=agents), ver
     return _render_legacy(base, flash, err, notice=notice)
 
 
@@ -2265,6 +2663,48 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", c)
         self.end_headers()
 
+    def _send_json(self, code, payload):
+        self._send(code, json.dumps(payload, ensure_ascii=False),
+                   "application/json; charset=utf-8", cookies=getattr(self, "_auth_cookies", []),
+                   cache="private, no-store")
+
+    def _drain_body(self, length):
+        """Consome o corpo declarado (connection keep-alive segue sã)."""
+        remaining = length
+        while remaining > 0:
+            try:
+                chunk = self.rfile.read(min(remaining, 65536))
+            except OSError:
+                break
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _handle_agents_event(self, body):
+        """POST /api/agents/events: valida JSON + upsert e devolve o evento gravado."""
+        raw = (body or "").strip()
+        if not raw:
+            self._send_json(400, {"ok": False, "error": "corpo JSON obrigatório"})
+            return
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": "JSON inválido: %s" % exc})
+            return
+        try:
+            ev, err = upsert_agent_event(payload)
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(500, {"ok": False, "error": "falha ao gravar evento: %s" % exc})
+            return
+        if err:
+            self._send_json(400, {"ok": False, "error": err})
+            return
+        try:
+            count = len(read_agents())
+        except Exception:  # noqa: BLE001
+            count = 1
+        self._send_json(200, {"ok": True, "event": ev, "count": count})
+
     def _login_location(self):
         return "%s?next=%s" % (LOGIN_PATH, urllib.parse.quote("/painel/", safe=""))
 
@@ -2289,7 +2729,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if token_cookie_ok(self.headers.get("Cookie")):
             return True
-        if kind in ("version", "steps"):
+        if kind in ("version", "steps", "agents"):
             self._send(401, json.dumps({"error": "unauthenticated", "login_url": self._login_location()}),
                        "application/json; charset=utf-8")
         else:
@@ -2325,7 +2765,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._auth_cookies = cached
                 self._auth_degraded = True
                 return True
-            if kind in ("version", "steps"):
+            if kind in ("version", "steps", "agents"):
                 self._send(503, json.dumps({"error": "gateway_restarting", "retry_after": 5}),
                            "application/json; charset=utf-8", extra={"Retry-After": "5"})
             else:
@@ -2333,7 +2773,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         # sessão inválida (definitivo): tira esse cookie do cache
         auth_cache_drop(cookie)
-        if kind in ("version", "steps"):
+        if kind in ("version", "steps", "agents"):
             self._send(401, json.dumps({"error": "unauthenticated", "login_url": self._login_location()}),
                        "application/json; charset=utf-8", cookies=set_cookies)
         else:
@@ -2373,6 +2813,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/painel/refine-blocked", "/refine-blocked"):
             base = "/painel/" if path.startswith("/painel") else "/"
             return base, "refine-blocked", None
+        if path in ("/api/agents/events", "/painel/api/agents/events"):
+            base = "/painel/" if path.startswith("/painel") else "/"
+            return base, "agents", None
         if path in ("/painel/snooze-blocked", "/snooze-blocked"):
             base = "/painel/" if path.startswith("/painel") else "/"
             return base, "snooze-blocked", None
@@ -2453,6 +2896,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({"error": str(exc)}), "application/json; charset=utf-8",
                            cookies=self._auth_cookies)
             return
+        if kind == "agents":
+            try:
+                events = read_agents()
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(200, {"ok": True, "events": events, "count": len(events)})
+            return
         if kind == "img":
             cand, info = resolve_img(extra)
             if not cand:
@@ -2517,16 +2968,37 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         base, kind, _extra = self._route(parsed.path)
         if kind not in ("login", "approve", "approve-reco", "defer-reco", "improve-reco", "promote", "refine",
-                        "refine-blocked", "snooze-blocked", "unsnooze-blocked"):
+                        "refine-blocked", "snooze-blocked", "unsnooze-blocked", "agents"):
             self._send(404, "not found\n", "text/plain; charset=utf-8")
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
+        if kind == "agents":
+            # API JSON: corpo limitado (413 se exceder) e resposta JSON em erro.
+            too_big = length > AGENTS_MAX_BYTES
+            body = ""
+            if too_big:
+                self._drain_body(length)
+            elif length > 0:
+                body = self.rfile.read(length).decode("utf-8", "replace")
+            if not self._gate(kind):
+                return
+            if not self._origin_ok():
+                self._send_json(403, {"ok": False, "error": "origem não permitida"})
+                return
+            if too_big:
+                self._send_json(413, {"ok": False,
+                                      "error": "corpo excede %d bytes" % AGENTS_MAX_BYTES})
+                return
+            self._handle_agents_event(body)
+            return
         body = ""
         if 0 < length <= 32768:
             body = self.rfile.read(length).decode("utf-8", "replace")
+        elif length > 32768:
+            self._drain_body(length)
         if kind == "login":
             self._handle_login_submit(parsed, base, body)
             return
@@ -2598,6 +3070,11 @@ def main():
     if AUTH_MODE == "none":
         sys.stderr.write("[painel] AVISO: PANEL_AUTH=none — painel SEM autenticação; "
                          "use só em localhost/rede confiável\n")
+    applied = apply_demo_defaults()
+    if DEMO_MODE:
+        sys.stderr.write("[painel] modo demo=%s (state=%s, db=%s, agents=%s)\n"
+                         % (",".join(applied) or "nenhum (dados reais presentes)",
+                            PAINEL_STATE, KANBAN_DB, AGENTS_FILE))
     try:
         start_hw_sampler()
     except Exception as exc:  # noqa: BLE001

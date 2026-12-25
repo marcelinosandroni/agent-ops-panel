@@ -56,6 +56,7 @@ from painel_server import (  # noqa: E402
     _steps_from_subagent,
     _tenant_counts,
     active_snoozes,
+    agents_path,
     cached,
     db_connect,
     get_task_status,
@@ -2500,8 +2501,19 @@ def _render_fila(state):
         out.append('  <div class="empty">nenhum card em execução</div>')
     out.append('</section>')
     return "\n".join(out)
+def _agents_sig():
+    """Assinatura do store de agentes (mtime + tamanho): entra no hash de versão
+    para o auto-refresh perceber POSTs novos em /api/agents/events."""
+    try:
+        st = os.stat(agents_path())
+    except OSError:
+        return b"agents:-"
+    return ("agents:%d:%d" % (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)).encode()
+
+
 def _version_for(raw, state):
-    src = raw + json.dumps(state, sort_keys=True, ensure_ascii=False, default=str).encode() + APP_VERSION.encode()
+    src = (raw + json.dumps(state, sort_keys=True, ensure_ascii=False, default=str).encode()
+           + APP_VERSION.encode() + _agents_sig())
     return hashlib.sha256(src).hexdigest()[:12]
 
 
@@ -2865,7 +2877,106 @@ def _summary_chips(state, projects, quota, health, data, now):
     return "\n".join(html)
 
 
-def build_page(data, state, quota, hw, health, ver, base, flash, err, now, notice=None):
+_AGENT_STATUS_UI = {
+    "running": ("wip", "rodando"),
+    "done": ("ok", "concluído"),
+    "blocked": ("crit", "bloqueado"),
+    "needs_input": ("warn", "aguardando você"),
+    "waiting": ("wait", "na fila"),
+}
+_AGENTS_DONE_SHOWN = 5  # done recentes visíveis; o resto fica no próprio arquivo (TTL 24h)
+
+
+def _agent_iso_ts(iso):
+    try:
+        dt = datetime.fromisoformat(str(iso or "").replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _agent_row_html(ev):
+    """Linha de um agente externo: chip, título, status, barra, nota, link."""
+    agent = str(ev.get("agent") or "")
+    status = str(ev.get("status") or "")
+    tone, label = _AGENT_STATUS_UI.get(status, ("wait", status or "?"))
+    title = _clean(ev.get("title") or ev.get("task_id") or "", 140)
+    progress = ev.get("progress")
+    pct = None
+    if isinstance(progress, (int, float)) and not isinstance(progress, bool):
+        try:
+            pct = max(0, min(100, int(round(float(progress)))))
+        except (TypeError, ValueError):
+            pct = None
+    ts = _agent_iso_ts(ev.get("updated_at"))
+    meta = ("%d%% · " % pct if pct is not None else "") + (_hhmm(ts) if ts else "—")
+    top = ['<span class="ag-chip mono" title="agente">%s</span>' % _esc(agent),
+           '<span class="ag-title">%s</span>' % _esc(title),
+           '<span class="pill %s">%s</span>' % (_esc(tone), _esc(label)),
+           '<span class="ag-meta mono" title="updated_at %s">%s</span>'
+           % (_esc(ev.get("updated_at") or ""), _esc(meta))]
+    if ev.get("url"):
+        top.append('<a class="ag-link" href="%s" target="_blank" rel="noopener noreferrer">'
+                   'abrir ↗</a>' % _esc(ev.get("url")))
+    out = ['<li class="ag-row" data-agent="%s" data-task="%s" data-status="%s">'
+           % (_esc(agent), _esc(ev.get("task_id") or ""), _esc(status)),
+           '  <span class="ag-top">%s</span>' % "".join(top)]
+    fill_tone = {"blocked": " crit", "needs_input": " warn", "running": "", "waiting": "",
+                 "done": ""}.get(status, "")
+    if pct is not None:
+        out.append('  <div class="ag-bar" role="img" aria-label="progresso %d%%">'
+                   '<i class="fill%s" style="width:%d%%"></i></div>' % (pct, fill_tone, pct))
+    elif status != "done":
+        out.append('  <div class="ag-bar indet" role="img" aria-label="progresso indeterminado">'
+                   '<i class="fill"></i></div>')
+    if ev.get("note"):
+        out.append('  <span class="ag-note">%s</span>' % _esc(_clean(ev.get("note"), 500)))
+    out.append('</li>')
+    return "\n".join(out)
+
+
+def _render_agents(events, now_ts=None):
+    """Seção 'Agentes' (ingest genérico). Não renderiza nada sem eventos."""
+    evs = [e for e in (events or []) if isinstance(e, dict) and e.get("agent") and e.get("status")]
+    if not evs:
+        return ""
+    evs.sort(key=lambda e: _agent_iso_ts(e.get("updated_at")) or 0, reverse=True)
+    active = [e for e in evs if e.get("status") != "done"]
+    done = [e for e in evs if e.get("status") == "done"]
+    agents_n = len({e.get("agent") for e in active})
+    out = ['<section class="card block wide agents-sec" id="agentes" data-sec="agentes" aria-label="Agentes">']
+    head = ['<h2>Agentes</h2>']
+    if active:
+        head.append('<span class="seccount" title="%d evento(s) ativo(s) · %d agente(s)">%d</span>'
+                    % (len(active), agents_n, len(active)))
+        head.append('<span class="pill wip">%d rodando</span>'
+                    % len([e for e in active if e.get("status") == "running"]))
+    if done:
+        head.append('<span class="pill wait">%d concluído%s</span>'
+                    % (len(done), "" if len(done) == 1 else "s"))
+    head.append(_sec_toggle("agentes", "Agentes"))
+    out.append('  <div class="card-head">%s</div>' % "".join(head))
+    if active:
+        out.append('  <ul class="agents">')
+        for ev in active:
+            out.append(_agent_row_html(ev))
+        out.append('  </ul>')
+    if done:
+        out.append('  <details class="ag-done">')
+        out.append('    <summary>%d concluído%s · recentes (24h)</summary>'
+                   % (len(done), "" if len(done) == 1 else "s"))
+        out.append('    <ul class="agents">')
+        for ev in done[:_AGENTS_DONE_SHOWN]:
+            out.append(_agent_row_html(ev))
+        out.append('    </ul>')
+        out.append('  </details>')
+    out.append('</section>')
+    return "\n".join(out)
+
+
+def build_page(data, state, quota, hw, health, ver, base, flash, err, now, notice=None, agents=None):
     projects = [p for p in (data.get("projects") or []) if isinstance(p, dict)]
     counts = state.get("counts") or {}
     now_txt = now.strftime("%Y-%m-%d · %H:%M") + " BRT"
@@ -2933,6 +3044,9 @@ def build_page(data, state, quota, hw, health, ver, base, flash, err, now, notic
     parts.append(_render_limits())
     parts.append(_render_fila(state))
     parts.append('</section>')
+    agents_html = _render_agents(agents, now.timestamp())
+    if agents_html:
+        parts.append(agents_html)
     parts.append('<section class="grid" data-sec="projects" aria-label="Projetos">')
     parts.append('<div class="subhead proj-head">Projetos <span class="dim">· %d</span>%s</div>'
                  % (len(projects), _sec_toggle("projects", "Projetos")))
@@ -3079,6 +3193,7 @@ __all__ = [
     "_related_entregue",
     "_render_attention",
     "_render_doing",
+    "_render_agents",
     "_render_fila",
     "_render_health",
     "_render_limits",
@@ -3090,6 +3205,7 @@ __all__ = [
     "_render_run_progress",
     "_render_snoozed_box",
     "_render_steps_layer",
+    "_agents_sig",
     "_resolve_blocked_validate",
     "_resolve_ref",
     "_ro_connect",

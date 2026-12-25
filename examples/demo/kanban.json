@@ -1,0 +1,194 @@
+{
+  "_comment": "Fixture sintética do modo demo. Campos *_ago_s viram timestamps relativos a agora ao materializar o sqlite (examples/demo -> kanban.db de runtime).",
+  "tasks": [
+    {
+      "id": "t_demo0001",
+      "title": "Implementar upload de avatar no perfil (demo)",
+      "body": "Card fictício em execução para demonstrar o painel.",
+      "assignee": "dev",
+      "status": "running",
+      "priority": 2,
+      "created_by": "lead",
+      "created_at_ago_s": 2400,
+      "started_at_ago_s": 1500,
+      "max_runtime_seconds": 3600,
+      "last_heartbeat_at_ago_s": 20,
+      "current_run_id": 1,
+      "block_recurrences": 0,
+      "tenant": "tenant-aurora",
+      "workspace_kind": "scratch"
+    },
+    {
+      "id": "t_demo0002",
+      "title": "Gerar relatório de vendas fictício (demo)",
+      "body": "Segundo card em execução, sem progresso explícito (barra por tempo).",
+      "assignee": "dev",
+      "status": "running",
+      "priority": 1,
+      "created_by": "lead",
+      "created_at_ago_s": 1200,
+      "started_at_ago_s": 420,
+      "max_runtime_seconds": 1800,
+      "last_heartbeat_at_ago_s": 15,
+      "current_run_id": 2,
+      "block_recurrences": 0,
+      "tenant": "tenant-borboleta",
+      "workspace_kind": "scratch"
+    },
+    {
+      "id": "t_demo0003",
+      "title": "Integração com gateway de pagamento de exemplo",
+      "body": "Card blocked aguardando credencial fictícia.",
+      "assignee": "dev",
+      "status": "blocked",
+      "priority": 3,
+      "created_by": "lead",
+      "created_at_ago_s": 9000,
+      "started_at_ago_s": 5000,
+      "block_kind": "needs_input",
+      "block_recurrences": 1,
+      "tenant": "tenant-borboleta",
+      "workspace_kind": "scratch"
+    },
+    {
+      "id": "t_demo0004",
+      "title": "Ajustar textos de exemplo da landing (demo)",
+      "status": "todo",
+      "priority": 2,
+      "created_by": "lead",
+      "created_at_ago_s": 3600,
+      "tenant": "tenant-aurora",
+      "workspace_kind": "scratch"
+    },
+    {
+      "id": "t_demo0005",
+      "title": "Webhook de exemplo para notificações (demo)",
+      "status": "todo",
+      "priority": 2,
+      "created_by": "lead",
+      "created_at_ago_s": 2800,
+      "tenant": "tenant-cometa",
+      "workspace_kind": "scratch"
+    },
+    {
+      "id": "t_demo0006",
+      "title": "Layout base da home fictícia (demo)",
+      "status": "done",
+      "priority": 2,
+      "created_by": "lead",
+      "created_at_ago_s": 90000,
+      "started_at_ago_s": 88000,
+      "completed_at_ago_s": 82000,
+      "tenant": "tenant-aurora",
+      "workspace_kind": "scratch"
+    },
+    {
+      "id": "t_demo0007",
+      "title": "Fluxo de login de demonstração (demo)",
+      "status": "done",
+      "priority": 2,
+      "created_by": "lead",
+      "created_at_ago_s": 70000,
+      "started_at_ago_s": 68000,
+      "completed_at_ago_s": 64000,
+      "tenant": "tenant-aurora",
+      "workspace_kind": "scratch"
+    },
+    {
+      "id": "t_demo0008",
+      "title": "Endpoint /pedidos (mock) (demo)",
+      "status": "done",
+      "priority": 2,
+      "created_by": "lead",
+      "created_at_ago_s": 60000,
+      "started_at_ago_s": 58000,
+      "completed_at_ago_s": 52000,
+      "tenant": "tenant-borboleta",
+      "workspace_kind": "scratch"
+    },
+    {
+      "id": "t_demo0009",
+      "title": "Comando /ping de exemplo (demo)",
+      "status": "done",
+      "priority": 2,
+      "created_by": "lead",
+      "created_at_ago_s": 40000,
+      "started_at_ago_s": 39000,
+      "completed_at_ago_s": 36000,
+      "tenant": "tenant-cometa",
+      "workspace_kind": "scratch"
+    }
+  ],
+  "task_runs": [
+    {
+      "id": 1,
+      "task_id": "t_demo0001",
+      "profile": "dev",
+      "status": "running",
+      "worker_pid": 4242,
+      "started_at_ago_s": 1500,
+      "max_runtime_seconds": 3600,
+      "last_heartbeat_at_ago_s": 20,
+      "metadata": "{\"progress\": 55}"
+    },
+    {
+      "id": 2,
+      "task_id": "t_demo0002",
+      "profile": "dev",
+      "status": "running",
+      "worker_pid": 4243,
+      "started_at_ago_s": 420,
+      "max_runtime_seconds": 1800,
+      "last_heartbeat_at_ago_s": 15,
+      "metadata": "{}"
+    },
+    {
+      "id": 3,
+      "task_id": "t_demo0006",
+      "profile": "dev",
+      "status": "done",
+      "worker_pid": 4001,
+      "started_at_ago_s": 88000,
+      "ended_at_ago_s": 82000,
+      "max_runtime_seconds": 3600,
+      "outcome": "done",
+      "metadata": "{}"
+    }
+  ],
+  "task_comments": [
+    {
+      "task_id": "t_demo0001",
+      "author": "dev",
+      "body": "Preview do avatar redimensionado para 256px (demo).",
+      "created_at_ago_s": 90
+    },
+    {
+      "task_id": "t_demo0003",
+      "author": "dev",
+      "body": "Preciso da chave fictícia do gateway de exemplo para continuar.",
+      "created_at_ago_s": 4600
+    }
+  ],
+  "task_events": [
+    {
+      "task_id": "t_demo0001",
+      "run_id": 1,
+      "kind": "heartbeat",
+      "payload": "{\"note\": \"rodando testes do upload (demo)\"}",
+      "created_at_ago_s": 300
+    },
+    {
+      "task_id": "t_demo0002",
+      "run_id": 2,
+      "kind": "heartbeat",
+      "payload": "{\"note\": \"agregando vendas do mês fictício (demo)\"}",
+      "created_at_ago_s": 180
+    },
+    {
+      "task_id": "t_demo0003",
+      "kind": "blocked",
+      "payload": "{\"reason\": \"aguardando credencial de exemplo\"}",
+      "created_at_ago_s": 4600
+    }
+  ]
+}

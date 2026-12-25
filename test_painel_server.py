@@ -8,6 +8,7 @@ tmpdir, injeta um card blocked de TESTE e roda render / approve / approve-reco
 Rodar:  cd ~/.hermes/scripts && /usr/bin/python3 -m unittest test_painel_server -v
 """
 
+import http.client
 import json
 import os
 import re
@@ -3131,6 +3132,449 @@ class AuthConfigTest(unittest.TestCase):
             self.assertTrue(any("PANEL_AUTH" in e for e in ps.validate_config()))
         finally:
             ps.AUTH_MODE, ps.PANEL_TOKEN = old_mode, old_token
+
+
+class AgentsIngestTest(unittest.TestCase):
+    """Ingest genérico de agentes externos: store, API, auth, validação, prune e render."""
+
+    TOKEN = "tok-agentes-teste"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="agentes-test-")
+        self.old = (ps.AGENTS_FILE, ps.AUTH_MODE, ps.PANEL_TOKEN, ps.AGENTS_TTL)
+        ps.AGENTS_FILE = os.path.join(self.tmp, "external_agents.json")
+        ps.AUTH_MODE = "token"
+        ps.PANEL_TOKEN = self.TOKEN
+        self.srv = ps.ThreadingHTTPServer(("127.0.0.1", 0), ps.Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        ps.AGENTS_FILE, ps.AUTH_MODE, ps.PANEL_TOKEN, ps.AGENTS_TTL = self.old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _req(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        hd = dict(headers or {})
+        data = None
+        if body is not None:
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            hd.setdefault("Content-Type", "application/json; charset=utf-8")
+        conn.request(method, path, body=data, headers=hd)
+        r = conn.getresponse()
+        raw = r.read().decode("utf-8", "replace")
+        st = r.status
+        hdr = {k.lower(): v for k, v in r.getheaders()}
+        conn.close()
+        return st, raw, hdr
+
+    def _auth(self, extra=None):
+        h = {"Authorization": "Bearer " + self.TOKEN}
+        h.update(extra or {})
+        return h
+
+    def _post_event(self, **over):
+        payload = {"agent": "codex", "task_id": "task/42", "title": "Refatora parser",
+                   "status": "running"}
+        payload.update(over)
+        return self._req("POST", "/api/agents/events", json.dumps(payload), self._auth())
+
+    def _get_events(self):
+        st, raw, _h = self._req("GET", "/api/agents/events", headers=self._auth())
+        self.assertEqual(st, 200, raw)
+        return json.loads(raw)
+
+    # ── roundtrip ──
+    def test_post_get_roundtrip_e_render(self):
+        st, raw, hdr = self._post_event(progress=42, note="testes rodando",
+                                        url="https://example.com/pr/42")
+        self.assertEqual(st, 200, raw)
+        self.assertIn("application/json", hdr.get("content-type", ""))
+        body = json.loads(raw)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["count"], 1)
+        ev = body["event"]
+        self.assertEqual(ev["agent"], "codex")
+        self.assertEqual(ev["task_id"], "task/42")
+        self.assertEqual(ev["status"], "running")
+        self.assertEqual(ev["progress"], 42)
+        self.assertEqual(ev["note"], "testes rodando")
+        self.assertEqual(ev["url"], "https://example.com/pr/42")
+        self.assertTrue(ev["updated_at"])
+
+        data = self._get_events()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["events"][0]["task_id"], "task/42")
+
+        # store persistido em disco (JSON legível)
+        with open(ps.AGENTS_FILE, encoding="utf-8") as fh:
+            disk = json.load(fh)
+        self.assertEqual(disk["version"], 1)
+        self.assertEqual(len(disk["events"]), 1)
+
+        # render mostra a seção com agente, título, status, progresso, nota e link
+        page, _ver = ps.render_page()
+        self.assertIn('id="agentes"', page)
+        self.assertIn('data-agent="codex"', page)
+        self.assertIn('data-task="task/42"', page)
+        self.assertIn("Refatora parser", page)
+        self.assertIn('aria-label="progresso 42%"', page)
+        self.assertIn("testes rodando", page)
+        self.assertIn('href="https://example.com/pr/42"', page)
+        self.assertIn('class="pill wip">rodando<', page)
+
+    def test_upsert_por_agent_e_task(self):
+        self._post_event(progress=10)
+        st, raw, _h = self._post_event(status="done", progress=100, note="feito")
+        self.assertEqual(st, 200, raw)
+        data = self._get_events()
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["events"][0]["status"], "done")
+        self.assertEqual(data["events"][0]["progress"], 100)
+        # mesmo task_id, outro agente = outro evento
+        st, _raw, _h = self._post_event(agent="claude-code")
+        self.assertEqual(st, 200)
+        self.assertEqual(self._get_events()["count"], 2)
+
+    # ── auth ──
+    def test_auth_bearer_e_cookie(self):
+        payload = json.dumps({"agent": "codex", "task_id": "t1", "status": "running"})
+        st, _raw, _h = self._req("GET", "/api/agents/events")
+        self.assertEqual(st, 401)
+        self.assertEqual(json.loads(_raw)["error"], "unauthenticated")
+        st, _raw, _h = self._req("POST", "/api/agents/events", payload)
+        self.assertEqual(st, 401)
+        self.assertFalse(os.path.exists(ps.AGENTS_FILE))
+        st, _raw, _h = self._req("GET", "/api/agents/events",
+                                 headers={"Authorization": "Bearer errado"})
+        self.assertEqual(st, 401)
+        st, raw, _h = self._req("POST", "/api/agents/events", payload, self._auth())
+        self.assertEqual(st, 200, raw)
+        st, raw, _h = self._req("GET", "/api/agents/events", headers=self._auth())
+        self.assertEqual(st, 200, raw)
+        # cookie derivado do token também libera a API
+        cookie = "%s=%s" % (ps.TOKEN_COOKIE, ps.token_cookie_value())
+        st, raw, _h = self._req("GET", "/api/agents/events", headers={"Cookie": cookie})
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["count"], 1)
+
+    # ── validação ──
+    def test_validacao_400(self):
+        bad_bodies = [
+            "",
+            "{nao json",
+            "[]",
+            json.dumps({"agent": "codex", "task_id": "t1", "status": "voando"}),
+            json.dumps({"agent": "codex", "task_id": "t1", "title": "x", "status": "running",
+                        "progress": 150}),
+            json.dumps({"agent": "codex", "task_id": "t1", "title": "x", "status": "running",
+                        "progress": "muito"}),
+            json.dumps({"agent": "codex", "task_id": "t1", "title": "x", "status": "running",
+                        "progress": True}),
+            json.dumps({"agent": "codex", "task_id": "t1", "title": "x", "status": "running",
+                        "url": "javascript:alert(1)"}),
+            json.dumps({"agent": "codex", "task_id": "t1", "title": "x" * 201, "status": "running"}),
+            json.dumps({"agent": "codex", "task_id": "t1", "title": "x", "status": "running",
+                        "note": "n" * 501}),
+            json.dumps({"agent": "", "task_id": "t1", "status": "running"}),
+            json.dumps({"agent": "codex", "task_id": "a b c", "status": "running"}),
+            json.dumps({"agent": "codex", "task_id": "t1", "status": "running",
+                        "updated_at": "amanha"}),
+            json.dumps({"agent": "codex", "task_id": "t1", "title": 123, "status": "running"}),
+        ]
+        for body in bad_bodies:
+            st, raw, _h = self._req("POST", "/api/agents/events", body, self._auth())
+            self.assertEqual(st, 400, "esperava 400 para %r -> %s %s" % (body[:80], st, raw))
+            parsed = json.loads(raw)
+            self.assertFalse(parsed["ok"])
+            self.assertTrue(parsed["error"])
+        self.assertFalse(os.path.exists(ps.AGENTS_FILE))
+        # status inválido também via report-style (e all caps vira lower)
+        st, raw, _h = self._post_event(status="RUNNING", title="   ")
+        self.assertEqual(st, 400, raw)
+        st, raw, _h = self._post_event(title=None, status="waiting")
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["event"]["title"], "task/42")
+
+    def test_corpo_excessivo_413(self):
+        payload = json.dumps({"agent": "codex", "task_id": "t1", "title": "x",
+                              "status": "running", "note": "n" * 20000})
+        self.assertGreater(len(payload), ps.AGENTS_MAX_BYTES)
+        st, raw, _h = self._req("POST", "/api/agents/events", payload, self._auth())
+        self.assertEqual(st, 413, raw)
+        self.assertIn("excede", json.loads(raw)["error"])
+        self.assertFalse(os.path.exists(ps.AGENTS_FILE))
+
+    # ── prune / expiração ──
+    def test_prune_entradas_antigas(self):
+        now = time.time()
+        old_iso = ps.datetime.fromtimestamp(now - 25 * 3600, ps.BRT).isoformat(timespec="seconds")
+        fresh_iso = ps.datetime.fromtimestamp(now - 60, ps.BRT).isoformat(timespec="seconds")
+        with open(ps.AGENTS_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "events": [
+                {"agent": "velho", "task_id": "a1", "title": "antigo", "status": "running",
+                 "updated_at": old_iso},
+                {"agent": "novo", "task_id": "b2", "title": "recente", "status": "running",
+                 "updated_at": fresh_iso},
+            ]}, fh)
+        data = self._get_events()
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["events"][0]["agent"], "novo")
+        # POST com updated_at expirado não entra
+        st, raw, _h = self._post_event(updated_at=old_iso)
+        self.assertEqual(st, 400, raw)
+        self.assertIn("expirado", json.loads(raw)["error"])
+
+    def test_prune_respeita_ttl_configurado(self):
+        now = time.time()
+        iso = ps.datetime.fromtimestamp(now - 120, ps.BRT).isoformat(timespec="seconds")
+        with open(ps.AGENTS_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"events": [{"agent": "x", "task_id": "t1", "title": "x",
+                                   "status": "running", "updated_at": iso}]}, fh)
+        self.assertEqual(len(ps.read_agents()), 1)
+        ps.AGENTS_TTL = 60
+        self.assertEqual(len(ps.read_agents()), 0)
+
+    # ── versão (auto-refresh) ──
+    def test_version_muda_ao_reportar(self):
+        _page0, ver0 = ps.render_page()
+        st, _raw, _h = self._post_event()
+        self.assertEqual(st, 200)
+        _page1, ver1 = ps.render_page()
+        self.assertNotEqual(ver0, ver1)
+
+    # ── UI ──
+    def test_render_nao_mostra_secao_sem_eventos(self):
+        page, _ver = ps.render_page()
+        self.assertNotIn('id="agentes"', page)
+        self.assertEqual(ps._render_agents([]), "")
+        self.assertEqual(ps._render_agents(None), "")
+
+    def test_render_done_colapsado_e_barra_indeterminada(self):
+        self._post_event(agent="codex", task_id="a1", title="Ativo sem pct", status="running")
+        self._post_event(agent="codex", task_id="a2", title="Primeiro done", status="done")
+        self._post_event(agent="claude-code", task_id="a3", title="Segundo done", status="done")
+        page, _ver = ps.render_page()
+        self.assertIn('class="ag-bar indet"', page)
+        self.assertIn('<details class="ag-done">', page)
+        # ativos ficam fora do bloco colapsado; done ficam dentro
+        i_active = page.find('data-task="a1"')
+        i_done_open = page.find('<details class="ag-done">')
+        i_done1 = page.find('data-task="a2"')
+        i_done2 = page.find('data-task="a3"')
+        self.assertTrue(0 < i_active < i_done_open < i_done1 < i_done2, (i_active, i_done_open, i_done1, i_done2))
+        self.assertIn('data-agent="claude-code"', page)
+        # status blocked/needs_input usam tons próprios
+        self._post_event(agent="opencode", task_id="b1", title="Travado", status="blocked",
+                         progress=10)
+        page, _ver = ps.render_page()
+        self.assertIn('class="fill crit" style="width:10%"', page)
+
+    def test_upserts_concorrentes_nao_corrompem_store(self):
+        results = []
+
+        def worker(i):
+            st, raw, _h = self._req(
+                "POST", "/api/agents/events",
+                json.dumps({"agent": "codex", "task_id": "par/%d" % i, "title": "T%d" % i,
+                            "status": "running"}),
+                self._auth())
+            results.append(st)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results, [200] * 8)
+        data = self._get_events()
+        self.assertEqual(data["count"], 8)
+        self.assertEqual(len({e["task_id"] for e in data["events"]}), 8)
+
+
+class ReportScriptTest(unittest.TestCase):
+    """scripts/report.py + scripts/report.sh enviam evento de verdade ao painel."""
+
+    TOKEN = "tok-report-teste"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="report-test-")
+        self.old = (ps.AGENTS_FILE, ps.AUTH_MODE, ps.PANEL_TOKEN)
+        ps.AGENTS_FILE = os.path.join(self.tmp, "external_agents.json")
+        ps.AUTH_MODE = "token"
+        ps.PANEL_TOKEN = self.TOKEN
+        self.srv = ps.ThreadingHTTPServer(("127.0.0.1", 0), ps.Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        ps.AGENTS_FILE, ps.AUTH_MODE, ps.PANEL_TOKEN = self.old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _events(self):
+        return ps.read_agents()
+
+    def test_report_py_envia_evento(self):
+        cmd = [sys.executable, os.path.join(SCRIPTS_DIR, "scripts", "report.py"),
+               "--url", "http://127.0.0.1:%d" % self.port, "--token", self.TOKEN,
+               "--agent", "claude-code", "--task", "issue#7", "--title", "Corrige bug de demo",
+               "--status", "running", "--progress", "35", "--note", "build verde",
+               "--url-link", "https://example.com/issue/7"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("HTTP 200", r.stdout)
+        self.assertNotIn(self.TOKEN, r.stdout + r.stderr)
+        evs = self._events()
+        self.assertEqual(len(evs), 1)
+        ev = evs[0]
+        self.assertEqual((ev["agent"], ev["task_id"], ev["status"], ev["progress"]),
+                         ("claude-code", "issue#7", "running", 35))
+        self.assertEqual(ev["title"], "Corrige bug de demo")
+        self.assertEqual(ev["note"], "build verde")
+        self.assertEqual(ev["url"], "https://example.com/issue/7")
+
+    def test_report_sh_usa_env(self):
+        env = dict(os.environ, PANEL_URL="http://127.0.0.1:%d" % self.port,
+                   PANEL_TOKEN=self.TOKEN)
+        r = subprocess.run(
+            [os.path.join(SCRIPTS_DIR, "scripts", "report.sh"),
+             "--agent", "opencode", "--task", "T-9", "--title", "Via wrapper",
+             "--status", "needs_input", "--note", "aguardando revisão"],
+            capture_output=True, text=True, timeout=20, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        evs = self._events()
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["agent"], "opencode")
+        self.assertEqual(evs[0]["status"], "needs_input")
+
+    def test_report_py_token_errado_falha(self):
+        cmd = [sys.executable, os.path.join(SCRIPTS_DIR, "scripts", "report.py"),
+               "--url", "http://127.0.0.1:%d" % self.port, "--token", "errado",
+               "--agent", "codex", "--task", "t1", "--status", "running"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("HTTP 401", r.stderr)
+        self.assertEqual(self._events(), [])
+
+
+class DemoModeTest(unittest.TestCase):
+    """PANEL_DEMO=1: dados sintéticos de examples/demo/ renderizam página completa sem Hermes."""
+
+    def _save(self):
+        return (ps.DEMO_MODE, ps.KANBAN_DB, ps.PAINEL_STATE, ps.AGENTS_FILE, ps.PROD_REPOS)
+
+    def _restore(self, saved):
+        (ps.DEMO_MODE, ps.KANBAN_DB, ps.PAINEL_STATE, ps.AGENTS_FILE, ps.PROD_REPOS) = saved
+
+    def test_demo_render_completo_sem_skips(self):
+        saved = self._save()
+        tmp = tempfile.mkdtemp(prefix="demo-test-")
+        old_env = os.environ.get("PANEL_DEMO_DIR")
+        os.environ["PANEL_DEMO_DIR"] = tmp
+        try:
+            ps.DEMO_MODE = True
+            applied = ps.apply_demo_defaults()
+            self.assertEqual(sorted(applied), ["agents", "kanban", "state"])
+            page, ver = ps.render_page()
+            self.assertTrue(ver)
+            # seções principais
+            for needle in ('id="health"', 'id="quota"', 'id="ec2"', 'id="limites"',
+                           'id="fila"', 'id="agentes"', 'data-slug="aurora-web"',
+                           'data-slug="borboleta-api"', 'data-slug="cometa-bot"'):
+                self.assertIn(needle, page)
+            # nada de projeto real do host
+            for leak in ("mimoney", "milife", "consigport", "marcelinosandroni"):
+                self.assertNotIn(leak, page.lower())
+            # render completa: card em andamento com detalhamento em passos
+            self.assertIn('class="doing-row"', page)
+            self.assertIn("data-steps-open", page)
+            m = re.search(r'id="steps-data">(.*?)</script>', page, re.S)
+            self.assertIsNotNone(m)
+            steps = json.loads(m.group(1).replace("<\\/", "</"))
+            self.assertTrue(steps, "steps-data vazio no demo")
+            self.assertIn("t_demo0001", steps)
+            self.assertTrue(all(v.get("ok") for v in steps.values()), steps)
+            self.assertTrue(any(v.get("steps") for v in steps.values()))
+            # build_steps funciona (o teste que pulava sem card em andamento agora roda)
+            self.assertTrue(ps.build_steps("t_demo0001", time.time()).get("ok"))
+            self.assertFalse(ps.build_steps("t_naoexiste", time.time()).get("ok"))
+            # agentes demo renderizados (ativos + recentes colapsados)
+            self.assertIn("data-agent=\"claude-code\"", page)
+            self.assertIn("aria-label=\"progresso 62%\"", page)
+            self.assertIn('<details class="ag-done">', page)
+        finally:
+            self._restore(saved)
+            if old_env is None:
+                os.environ.pop("PANEL_DEMO_DIR", None)
+            else:
+                os.environ["PANEL_DEMO_DIR"] = old_env
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_demo_ignora_dados_reais_e_sobe_http(self):
+        """Processo real com PANEL_DEMO=1 + PANEL_AUTH=none: 200, seção de agentes e POST."""
+        import socket
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        tmp = tempfile.mkdtemp(prefix="demo-http-")
+        env = dict(os.environ)
+        for k in ("PANEL_AUTH", "PANEL_TOKEN", "PANEL_DEMO", "PAINEL_DEMO_DIR", "PANEL_PORT",
+                  "PANEL_DATA_DIR", "PAINEL_HERMES_HOME", "KANBAN_DB", "PAINEL_STATE",
+                  "PAINEL_STATE_FILE", "PANEL_AGENTS_FILE"):
+            env.pop(k, None)
+        env.update({"PANEL_AUTH": "none", "PANEL_DEMO": "1", "PANEL_PORT": str(port),
+                    "PANEL_DEMO_DIR": tmp, "PANEL_DATA_DIR": tmp})
+        proc = subprocess.Popen([sys.executable, os.path.join(SCRIPTS_DIR, "painel_server.py")],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            page = None
+            last = None
+            for _ in range(60):
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:%d/painel/" % port,
+                                                timeout=5) as r:
+                        if r.status == 200:
+                            page = r.read().decode("utf-8", "replace")
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    last = exc
+                    time.sleep(0.25)
+            self.assertIsNotNone(page, "servidor demo não subiu: %r" % (last,))
+            self.assertIn('id="agentes"', page)
+            self.assertIn('data-slug="aurora-web"', page)
+            self.assertIn('data-agent="claude-code"', page)
+            # POST de evento de teste (auth none) e nova leitura mostra o agente novo
+            req = urllib.request.Request(
+                "http://127.0.0.1:%d/api/agents/events" % port,
+                data=json.dumps({"agent": "test-agent", "task_id": "smoke-1",
+                                 "title": "Evento de smoke", "status": "running",
+                                 "progress": 15}).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertTrue(json.loads(r.read().decode())["ok"])
+            with urllib.request.urlopen("http://127.0.0.1:%d/api/agents/events" % port,
+                                        timeout=5) as r:
+                evs = json.loads(r.read().decode())["events"]
+            self.assertTrue(any(e["agent"] == "test-agent" for e in evs))
+            with urllib.request.urlopen("http://127.0.0.1:%d/painel/" % port, timeout=5) as r:
+                page2 = r.read().decode("utf-8", "replace")
+            self.assertIn("Evento de smoke", page2)
+        finally:
+            proc.terminate()
+            try:
+                _out, err = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                _out, err = proc.communicate()
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertIn("modo demo", err)
 
 
 if __name__ == "__main__":
