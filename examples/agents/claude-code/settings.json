@@ -1,0 +1,26 @@
+{
+  "_comment": "Merge into .claude/settings.json (project) or ~/.claude/settings.json (user). Replace /ABS/PATH with the absolute path to this repo.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/ABS/PATH/examples/agents/claude-code/hook.sh running 25"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/ABS/PATH/examples/agents/claude-code/hook.sh done 100"
+          }
+        ]
+      }
+    ]
+  }
+}

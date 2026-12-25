@@ -2349,10 +2349,74 @@ def _sub1(pattern, repl, text, flags=0):
     return new if n else text
 
 
+def _render_empty(base="/painel/", notice=None):
+    """Página mínima quando não há painel-state.json nem painel.html (instalação nova)."""
+    state = read_state()
+    ver = _version_for(b"", state)
+    extra = ""
+    if notice:
+        extra = '<div class="note">%s</div>' % _esc(notice)
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="painel-version" content="%s">
+<title>Agent Ops Panel</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0; background:#0A0D12; color:#E7ECF3;
+    font:14px/1.55 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  main{max-width:760px; margin:8vh auto; padding:0 24px}
+  h1{font-size:22px; margin:0 0 6px}
+  .sub{color:#93A1B5; margin:0 0 22px}
+  .card{background:#121821; border:1px solid #222C3A; border-radius:12px; padding:16px 18px; margin:14px 0}
+  code{background:#1B2430; border-radius:6px; padding:1px 6px; font-size:12.5px}
+  pre{background:#1B2430; border-radius:8px; padding:10px 12px; overflow:auto; font-size:12.5px}
+  a{color:#B7F56A}
+  .note{background:rgba(229,163,76,.1); border:1px solid rgba(229,163,76,.45);
+    color:#E5A34C; border-radius:10px; padding:9px 12px; margin-bottom:16px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Agent Ops Panel</h1>
+  <p class="sub">No data yet — the panel is running, waiting for a data source.</p>
+  %s
+  <div class="card">
+    <b>1. Try the demo</b> (synthetic data, no Hermes):
+    <pre>PANEL_AUTH=none PANEL_DEMO=1 python3 painel_server.py</pre>
+  </div>
+  <div class="card">
+    <b>2. Feed it from any agent</b>:
+    <pre>scripts/report.sh --agent codex --task my-task --status running --progress 10</pre>
+    or POST to <code>/api/agents/events</code> (see the README).
+  </div>
+  <div class="card">
+    <b>3. Or point it at existing data</b>: set <code>PANEL_DATA_DIR</code> to a
+    directory containing <code>kanban.db</code> and
+    <code>shared/painel-state.json</code>.
+  </div>
+</main>
+<script>
+setInterval(function(){
+  fetch('%sversion',{cache:'no-store'}).then(function(r){return r.ok?r.json():null}).then(function(d){
+    var m=document.querySelector('meta[name="painel-version"]');
+    if(d&&m&&d.version&&d.version!==m.content){location.reload();}
+  }).catch(function(){});
+}, 15000);
+</script>
+</body>
+</html>""" % (_esc(ver), extra, _esc(base))
+
+
 def _render_legacy(base="/painel/", flash=None, err=None, notice=None):
     """Fallback: render antigo sobre painel.html (usado só se o JSON faltar)."""
-    with open(PAINEL_HTML, "rb") as fh:
-        raw = fh.read()
+    try:
+        with open(PAINEL_HTML, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return _render_empty(base, notice=notice), _version_for(b"", read_state())
     state = read_state()
     ver = _version_for(raw, state)
     html_text = raw.decode("utf-8", "replace")

@@ -1,0 +1,21 @@
+# Agent Ops Panel behind Caddy (automatic HTTPS).
+#
+# 1. Run the panel bound to localhost with token auth:
+#      PANEL_HOST=127.0.0.1 PANEL_PORT=8766 PANEL_AUTH=token PANEL_TOKEN=... python3 painel_server.py
+# 2. Add this site block to your Caddyfile and reload Caddy:
+#      caddy reload --config /etc/caddy/Caddyfile
+#
+# The panel serves /painel/, /login and /api/* from the same origin, so a
+# plain reverse_proxy is enough. Do NOT use PANEL_AUTH=none on a public host.
+#
+# If you use PANEL_AUTH=hermes behind an existing Hermes webapp domain, set
+# PAINEL_PUBLIC_HOST to the public hostname (Origin check) and keep the same
+# handle_path /painel* prefix as the webapp.
+
+ops.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8766 {
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Real-IP {remote_host}
+	}
+}

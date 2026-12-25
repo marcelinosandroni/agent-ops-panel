@@ -1,168 +1,380 @@
 # Agent Ops Panel
 
-Painel web de operações para agentes de código (Hermes, OpenCode, Claude Code, Codex):
-kanban, cards em andamento com trilha de passos, saúde de serviços, quota, hardware e
-fila de refinamento — servido por um único processo Python **stdlib-only**.
+A single-page **ops dashboard for AI coding agents** — Hermes, OpenCode,
+Claude Code, Codex, or your own. One Python process, zero dependencies, no
+build step.
 
-> Status: **Fase 2** — ingest genérico de agentes externos (`/api/agents/events` +
-> `scripts/report.py`), modo demo com dados sintéticos (`PANEL_DEMO=1`). Docs de deploy
-> (systemd/Caddy/Docker) e publicação ficam para a Fase 3.
+![Agent Ops Panel dashboard (demo mode)](docs/screenshot.png)
+
+Track what your agents are doing right now, approve or unblock what waits on
+a human, watch service health, quota and machine resources, and let any agent
+report progress through one tiny HTTP API.
+
+> **Português:** resumo em [PT-BR](#pt-br-resumo) no fim do documento.
+
+## Features
+
+- **Live task rail** — tasks in progress with step trail, progress bar and
+  last note, fed from a kanban SQLite DB and/or external agent events.
+- **Kanban** — projects, cards, comments and events from a local `kanban.db`
+  (read-only, opened with `mode=ro`).
+- **Human-in-the-loop queue** — blocked tasks (`NEEDS_INPUT`) and
+  recommendations with actions: approve & unblock, refine (queued request),
+  defer/snooze, improve.
+- **Subagents / delegations** — snapshot of delegated work and running
+  subagents.
+- **Machine & quota** — CPU, RAM, disk, swap, uptime and provider quota from
+  the state snapshot (degrades cleanly when unavailable).
+- **Health checks** — configurable HTTP checks shown in the header
+  (`PAINEL_HEALTH_TARGETS`), fail-open per target.
+- **External agents** — generic ingest API `POST/GET /api/agents/events` with
+  progress, status and notes; entries expire (`PANEL_AGENTS_TTL`).
+- **Demo mode** — `PANEL_DEMO=1` renders the full page from synthetic data in
+  `examples/demo/`, no Hermes or kanban required.
+- **Auth modes** — `token` (default, fail-closed), `hermes` (webapp session)
+  or `none` (explicit local-only).
+- **Auto-refresh** — version hash polling; the page updates when data changes.
+
+Requires **Python 3.9+** (stdlib only — no `pip install`, no `npm`).
 
 ## Quickstart
 
-```bash
-git clone <repo> agent-ops-panel && cd agent-ops-panel
-export PANEL_AUTH=token PANEL_TOKEN=$(openssl rand -hex 24) PANEL_PORT=8766
-python3 painel_server.py
-# abra http://127.0.0.1:8766/painel/ e informe o token em /login
-```
-
-Sem `PANEL_TOKEN` o servidor **recusa iniciar** (exit 2, fail-closed).
-Acesso programático (agentes/curl): `curl -H "Authorization: Bearer $PANEL_TOKEN" http://127.0.0.1:8766/painel/version`.
-
-Requisitos: Python 3.9+ (stdlib; sem pip install).
-
-## Modo demo (sem Hermes, dados sintéticos)
+### Demo (one line, no dependencies)
 
 ```bash
+git clone https://github.com/marcelinosandroni/agent-ops-panel.git
+cd agent-ops-panel
 PANEL_AUTH=none PANEL_DEMO=1 PANEL_PORT=8766 python3 painel_server.py
-# abra http://127.0.0.1:8766/painel/
+# open http://127.0.0.1:8766/painel/
 ```
 
-`PANEL_DEMO=1` **ignora** qualquer dado real e usa os exemplos de `examples/demo/`
-(`state.json` + `kanban.json` + `events.json`, 3 projetos fictícios, cards em
-andamento/bloqueados/done e eventos de agentes). O `kanban.json` é materializado num
-`kanban.db` temporário em `$PANEL_DEMO_DIR` (default `<tmp>/agent-ops-panel-demo`) a
-cada start — nada é escrito em `~/.hermes`. Serve para ver a página completa
-(inclusive "Acontecendo agora" e a seção "Agentes") sem Hermes/Kanban.
-`PANEL_AUTH=none` é só para localhost/demo; em produção use `PANEL_AUTH=token`.
+`PANEL_AUTH=none` drops authentication: localhost/demo only. `PANEL_DEMO=1`
+ignores any real data and materializes `examples/demo/kanban.json` into a
+temporary `kanban.db` under `$PANEL_DEMO_DIR` (default
+`<tmp>/agent-ops-panel-demo`); nothing is written to your home directory.
 
-## Agentes externos (ingest genérico)
+### Production (token auth, fail-closed)
 
-Qualquer agente (Hermes, OpenCode, Claude Code, Codex, script próprio) reporta
-progresso no painel por HTTP:
+```bash
+export PANEL_HOST=127.0.0.1 PANEL_PORT=8766
+export PANEL_AUTH=token
+export PANEL_TOKEN="$(openssl rand -hex 24)"
+export PANEL_DATA_DIR="$HOME/.local/share/agent-ops-panel"   # kanban.db / state / events
+python3 painel_server.py
+# open http://127.0.0.1:8766/painel/ and enter the token at /login
+```
+
+Without `PANEL_TOKEN` the server **refuses to start** (exit 2, fail-closed).
+Programmatic access:
+
+```bash
+curl -H "Authorization: Bearer $PANEL_TOKEN" http://127.0.0.1:8766/api/agents/events
+```
+
+The panel is useful even with an empty `PANEL_DATA_DIR`: it renders an empty
+dashboard, and `POST /api/agents/events` starts filling the **Agents** section
+immediately.
+
+## Configuration (env)
+
+Nothing is hardcoded to a host path: all defaults derive from
+`PANEL_DATA_DIR` (default `~/.hermes`). A copy-paste template is in
+[`.env.example`](.env.example).
+
+| env | default | purpose |
+|---|---|---|
+| `PANEL_HOST` | `127.0.0.1` | bind address (alias `PAINEL_BIND`) |
+| `PANEL_PORT` | `8766` | listen port (1-65535) |
+| `PANEL_DATA_DIR` | `~/.hermes` | data root (alias `PAINEL_HERMES_HOME`) |
+| `PANEL_KANBAN_DB` | `$PANEL_DATA_DIR/kanban.db` | kanban SQLite (alias `KANBAN_DB`) |
+| `PANEL_STATE_FILE` | `$PANEL_DATA_DIR/shared/painel-state.json` | state snapshot (alias `PAINEL_STATE`) |
+| `PAINEL_QUEUE` | `$PANEL_DATA_DIR/shared/painel-queue.jsonl` | refinement queue |
+| `PAINEL_HTML` | `$PANEL_DATA_DIR/shared/painel.html` | static fallback |
+| `PANEL_AUTH` | `token` | auth mode: `token` / `hermes` / `none` |
+| `PANEL_TOKEN` | — | secret for `token` mode (required; never logged) |
+| `PANEL_COOKIE_NAME` | `panel_session` | session cookie name |
+| `PANEL_TOKEN_TTL` | `604800` | session cookie lifetime (s) |
+| `PANEL_DEMO` | — | `1` renders synthetic data from `examples/demo/` |
+| `PANEL_DEMO_DIR` | `<tmp>/agent-ops-panel-demo` | demo runtime directory |
+| `PANEL_AGENTS_FILE` | `$PANEL_DATA_DIR/external_agents.json` | external agents store |
+| `PANEL_AGENTS_TTL` | `86400` | expiry (s) of external agent entries |
+| `PAINEL_HEALTH_TARGETS` | built-in | JSON `[[key, label, url], ...]` health checks |
+| `PAINEL_WEBAPP_URL` | `http://127.0.0.1:9120` | Hermes webapp base (`hermes` mode) |
+| `PAINEL_WEBAPP_AUTH_PATH` | `/api/auth/me` | session validation endpoint (`hermes` mode) |
+| `PAINEL_PUBLIC_HOST` | `hermes.marcelinosandroni.com` | allowed Origin host (`hermes` mode) |
+| `PAINEL_LOGIN_PATH` | `/login` | login route (`hermes` mode redirect) |
+| `HERMES_BIN` | `hermes` on PATH / `~/.local/bin/hermes` | CLI for kanban actions |
+| `PAINEL_CACHE` | `1` | `0` disables caches (tests) |
+| `PANEL_URL` | `http://127.0.0.1:8766` | base URL used by `scripts/report.sh` |
+| `PANEL_TOKEN` | — | token used by `scripts/report.sh` |
+
+Note: `PANEL_TOKEN` is shared by the server and the report CLI on purpose.
+The token is never logged and never rendered into the page.
+
+## Security
+
+- **Fail-closed by default.** `PANEL_AUTH` defaults to `token`. Missing
+  `PANEL_TOKEN`, an unknown `PANEL_AUTH` or an invalid port makes the server
+  exit 2 with the list of errors — it never starts half-open.
+- **`token` mode**: protected routes answer `401` (JSON/API) or `302 → /login`
+  (pages). `POST /login` compares the token in constant time and sets an
+  `HttpOnly; SameSite=Lax` cookie whose value is derived from the token, not
+  the raw token. `Authorization: Bearer <token>` enables programmatic access.
+- **`hermes` mode**: delegates auth to the Hermes webapp session; fails closed
+  if the webapp cannot validate the session (with a short cookie cache to
+  survive gateway restarts).
+- **`none` mode**: no auth, only when explicitly requested (`PANEL_AUTH=none`)
+  — it prints a warning on stderr. Use on localhost only.
+- **Origin check** on state-changing POSTs, CSRF-resistant same-site cookie.
+- **External agent ingest** limits body size to 16 KB, validates and caps all
+  fields, writes atomically under a lock, and prunes entries by TTL (max 200).
+- **HTTPS**: put the panel behind a reverse proxy (Caddy example in
+  [`examples/Caddyfile.snippet`](examples/Caddyfile.snippet)) and keep the
+  bind on `127.0.0.1`. Do not expose `PANEL_AUTH=none` publicly.
+- **Report CLI** never prints the token and exits 2 on network failure.
+
+## Agent ingest API
+
+Any agent or script can report progress over HTTP.
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8766/api/agents/events \
   -H "Authorization: Bearer $PANEL_TOKEN" -H "Content-Type: application/json" \
-  -d '{"agent":"codex","task_id":"build/42","title":"Refatora parser","status":"running",
-       "progress":40,"note":"testes rodando","url":"https://example.com/pr/42"}'
+  -d '{"agent":"codex","task_id":"build/42","title":"Refactor parser","status":"running",
+       "progress":40,"note":"tests running","url":"https://example.com/pr/42"}'
 ```
 
-Campos: `agent` (1-40 chars), `task_id` (1-80 chars), `title` (opcional; default
-`task_id`; até 200), `status` ∈ `running|done|blocked|needs_input|waiting`,
-`progress` (0-100, opcional), `note` (até 500), `url` (http/https, até 500),
-`updated_at` (ISO 8601, opcional; default agora). Upsert por `(agent, task_id)`.
-Respostas: `200 {"ok":true,"event":{...},"count":N}`, `400` JSON inválido/campo
-inválido, `401` sem credencial, `413` corpo > 16 KB.
+| field | rule |
+|---|---|
+| `agent` | required, 1-40 chars |
+| `task_id` | required, 1-80 chars (upsert key with `agent`) |
+| `title` | optional, default `task_id`, max 200 |
+| `status` | required: `running \| done \| blocked \| needs_input \| waiting` |
+| `progress` | optional, 0-100 |
+| `note` | optional, max 500 |
+| `url` | optional, http/https, max 500 |
+| `updated_at` | optional ISO 8601 (default: now) |
 
-- `GET /api/agents/events` lista o estado atual (`{"ok":true,"events":[...],"count":N}`),
-  com o mesmo gate de auth do painel (cookie de sessão ou `Authorization: Bearer`).
-- Store: `external_agents.json` em `PANEL_DATA_DIR` (ou `PANEL_AGENTS_FILE`), escrita
-  atômica + lock; entradas mais velhas que `PANEL_AGENTS_TTL` (default 86400 s) são
-  podadas e o total é limitado a 200.
-- UI: seção **Agentes** (só aparece quando há eventos) com chip do agente, título,
-  status, barra de progresso (ou indeterminada quando `progress` não vem), última nota
-  e link; `done` recentes ficam num bloco colapsado. O mtime do store entra no hash de
-  versão, então o auto-refresh atualiza sozinho.
+Responses: `200 {"ok":true,"event":{...},"count":N}`, `400` invalid
+JSON/field, `401` missing credential, `413` body > 16 KB.
+`GET /api/agents/events` returns `{"ok":true,"events":[...],"count":N}` under
+the same auth gate.
 
-### CLI auxiliar
+Events are stored in `PANEL_AGENTS_FILE` (default
+`$PANEL_DATA_DIR/external_agents.json`), pruned after `PANEL_AGENTS_TTL`
+seconds, capped at 200 entries.
 
-`scripts/report.py` (stdlib, argparse) e o wrapper `scripts/report.sh` (lê
-`PANEL_URL`/`PANEL_TOKEN` do ambiente):
+### CLI: `scripts/report.py` / `scripts/report.sh`
+
+`scripts/report.py` is stdlib-only (argparse); `scripts/report.sh` is a thin
+wrapper that reads `PANEL_URL` and `PANEL_TOKEN` from the environment.
 
 ```bash
-# direto
+# direct
 python3 scripts/report.py --url http://127.0.0.1:8766 --token "$PANEL_TOKEN" \
-  --agent claude-code --task issue#7 --title "Corrige bug" --status running \
-  --progress 35 --note "build verde" --url-link https://example.com/issue/7
+  --agent claude-code --task issue#7 --title "Fix bug" --status running \
+  --progress 35 --note "build green" --url-link https://example.com/issue/7
 
-# wrapper via env
-PANEL_URL=http://127.0.0.1:8766 PANEL_TOKEN="$PANEL_TOKEN" scripts/report.sh \
-  --agent opencode --task T-9 --title "Em revisão" --status needs_input
+# via env (wrapper)
+export PANEL_URL=http://127.0.0.1:8766 PANEL_TOKEN="<token>"
+scripts/report.sh --agent opencode --task T-9 --title "In review" --status needs_input
 ```
 
-Exit codes: `0` aceito (HTTP 200), `1` erro HTTP do painel (ex.: 401/400), `2` falha
-de rede. O token nunca é impresso.
+Exit codes: `0` accepted (HTTP 200), `1` panel HTTP error (401/400/...), `2`
+network failure. `--quiet` suppresses the response body.
 
-## Arquivos
+## Integrate your agent
 
-| arquivo | papel |
+### Hermes (native)
+
+Hermes is the native source: the panel reads its `kanban.db`,
+`shared/painel-state.json`, `shared/painel-queue.jsonl` and uses the webapp
+session in `PANEL_AUTH=hermes` mode. Point `PANEL_DATA_DIR` at the Hermes home
+(default `~/.hermes`) and start the server; nothing else is needed. For a
+remote Hermes, expose the panel under the same Caddy domain as the webapp
+(see [`examples/Caddyfile.snippet`](examples/Caddyfile.snippet)).
+
+### Claude Code
+
+Hooks in `.claude/settings.json` call `examples/agents/claude-code/hook.sh` on
+`PreToolUse` (→ `running`) and `Stop` (→ `done`). See
+[`examples/agents/claude-code/`](examples/agents/claude-code/):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command",
+      "command": "/ABS/PATH/examples/agents/claude-code/hook.sh running 25"}]}],
+    "Stop": [{"hooks": [{"type": "command",
+      "command": "/ABS/PATH/examples/agents/claude-code/hook.sh done 100"}]}]
+  }
+}
+```
+
+The script reads the hook JSON on stdin and uses `session_id` as the task id.
+
+### OpenCode
+
+No lifecycle shell hooks, so use the wrapper
+[`examples/agents/opencode/opencode-report.sh`](examples/agents/opencode/)
+(plus a JS plugin sketch in its README):
+
+```bash
+export PANEL_URL=http://127.0.0.1:8766 PANEL_TOKEN="<token>"
+examples/agents/opencode/opencode-report.sh login-fix "fix the login bug"
+```
+
+### Codex
+
+`examples/agents/codex/AGENTS.md` tells Codex to report milestones itself, and
+`codex-report.sh` wraps `codex exec` for automatic `running`/`done`/`blocked`
+updates. See [`examples/agents/codex/`](examples/agents/codex/):
+
+```bash
+export PANEL_URL=http://127.0.0.1:8766 PANEL_TOKEN="<token>"
+examples/agents/codex/codex-report.sh parser-fix "refactor the parser"
+```
+
+### Any other agent
+
+Call `POST /api/agents/events` (or `scripts/report.sh`) on start, milestones
+and finish. That's the whole contract.
+
+## Deploy
+
+### Docker
+
+```bash
+docker build -t agent-ops-panel .
+docker run --rm -p 127.0.0.1:8766:8766 \
+  -e PANEL_AUTH=token -e PANEL_TOKEN="$(openssl rand -hex 24)" \
+  -v agent-ops-data:/data agent-ops-panel
+```
+
+### Docker Compose
+
+```bash
+export PANEL_TOKEN="$(openssl rand -hex 24)"
+docker compose up -d
+# demo instead: PANEL_AUTH=none PANEL_DEMO=1 docker compose up -d
+```
+
+The container runs as a non-root user (`panel`, uid 10001) and persists data
+in the `panel-data` volume (`/data`). See [`docker-compose.yml`](docker-compose.yml).
+
+### systemd (user unit)
+
+Copy [`examples/agent-ops-panel.service`](examples/agent-ops-panel.service)
+to `~/.config/systemd/user/`, create `~/.config/agent-ops-panel.env` with
+`PANEL_TOKEN` (mode `600`), then:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now agent-ops-panel.service
+loginctl enable-linger "$USER"   # keep running without an active session
+```
+
+### Caddy (HTTPS reverse proxy)
+
+Run the panel on `127.0.0.1:8766` with `token` (or `hermes`) auth and proxy a
+site to it — snippet in
+[`examples/Caddyfile.snippet`](examples/Caddyfile.snippet):
+
+```caddyfile
+ops.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8766
+}
+```
+
+## Files
+
+| path | role |
 |---|---|
-| `painel_server.py` | servidor HTTP (ThreadingHTTPServer), auth, leitura de kanban.db/estado, ações |
-| `painel_templates.py` | render do HTML (CSS/JS inline + assets) |
-| `painel_assets/` | `painel.css`, `painel.js` servidos pelo painel |
-| `test_painel_server.py` | suíte unittest (HTTP, render, auth, config) |
-| `scripts/report.py`, `scripts/report.sh` | CLI para agentes externos reportarem eventos (`POST /api/agents/events`) |
-| `examples/demo/` | dados sintéticos do modo demo (`state.json`, `kanban.json`, `events.json`) |
-| `painel-queue-watchdog.sh`, `painel-refine-apply.py`, `painel-snooze-wake.py` | utilitários da fila de refinamento / snooze |
+| `painel_server.py` | HTTP server (ThreadingHTTPServer), auth, kanban/state reads, actions, ingest API |
+| `painel_templates.py` | HTML rendering (inline CSS/JS + assets) |
+| `painel_assets/` | `painel.css`, `painel.js` served by the panel |
+| `test_painel_server.py` | unittest suite (HTTP, render, auth, config, demo, ingest) |
+| `scripts/report.py`, `scripts/report.sh` | CLI for agents to report events |
+| `examples/demo/` | synthetic data for demo mode (`state.json`, `kanban.json`, `events.json`) |
+| `examples/agents/` | ready-to-use integrations for Claude Code, OpenCode, Codex |
+| `examples/agent-ops-panel.service`, `examples/Caddyfile.snippet` | deploy templates |
+| `Dockerfile`, `docker-compose.yml`, `.dockerignore` | container build/run |
+| `painel-queue-watchdog.sh`, `painel-refine-apply.py`, `painel-snooze-wake.py` | refinement queue / snooze helpers |
+| `docs/screenshot.png` | dashboard screenshot (demo mode) |
 
-## Configuração (env)
+## Data sources
 
-Nada é fixo no home do host: defaults derivam de `PANEL_DATA_DIR` (default `~/.hermes`).
+- `kanban.db` (SQLite, read-only): cards, projects, comments, events.
+- `shared/painel-state.json`: agent snapshot (gateway, quota, health, costs, delegations).
+- `shared/painel-queue.jsonl`: refinement queue.
+- `external_agents.json`: external agent events (ingest API).
+- Hermes webapp: session (auth) and `/api/health`.
+- Local hardware: CPU/RAM/disk sampler.
 
-| env | default | uso |
-|---|---|---|
-| `PANEL_DATA_DIR` | `~/.hermes` | raiz dos dados (alias legado `PAINEL_HERMES_HOME`) |
-| `PANEL_KANBAN_DB` | `$PANEL_DATA_DIR/kanban.db` | sqlite do kanban (alias `KANBAN_DB`) |
-| `PANEL_STATE_FILE` | `$PANEL_DATA_DIR/shared/painel-state.json` | estado do painel (alias `PAINEL_STATE`) |
-| `PAINEL_QUEUE` | `$PANEL_DATA_DIR/shared/painel-queue.jsonl` | fila de refinos |
-| `PAINEL_HTML` | `$PANEL_DATA_DIR/shared/painel.html` | fallback estático |
-| `PANEL_HOST` | `127.0.0.1` | bind (alias `PAINEL_BIND`) |
-| `PANEL_PORT` | `8766` | porta (1-65535) |
-| `PANEL_AUTH` | `token` | modo de auth: `token` / `hermes` / `none` |
-| `PANEL_TOKEN` | — | segredo do modo `token` (obrigatório; nunca logado) |
-| `PANEL_COOKIE_NAME` | `panel_session` | nome do cookie de sessão |
-| `PANEL_TOKEN_TTL` | `604800` | validade do cookie (s) |
-| `PAINEL_WEBAPP_URL` | `http://127.0.0.1:9120` | webapp do Hermes (modo `hermes`) |
-| `PAINEL_WEBAPP_AUTH_PATH` | `/api/auth/me` | endpoint de validação de sessão |
-| `PAINEL_PUBLIC_HOST` | `hermes.marcelinosandroni.com` | host público permitido no check de Origin |
-| `PAINEL_LOGIN_PATH` | `/login` | rota de login (redirect para o webapp no modo `hermes`) |
-| `PAINEL_HEALTH_TARGETS` | embutido | JSON `[[chave, rótulo, url], ...]` dos checks de saúde |
-| `HERMES_BIN` | `hermes` no PATH / `~/.local/bin/hermes` | CLI para ações de kanban |
-| `PAINEL_CACHE` | `1` | `0` desliga caches (testes) |
-| `PANEL_AGENTS_FILE` | `$PANEL_DATA_DIR/external_agents.json` | store de eventos de agentes externos |
-| `PANEL_AGENTS_TTL` | `86400` | validade (s) das entradas do store de agentes |
-| `PANEL_DEMO` | — | `1` usa os dados sintéticos de `examples/demo/` (ignora dados reais) |
-| `PANEL_DEMO_DIR` | `<tmp>/agent-ops-panel-demo` | diretório de runtime do modo demo |
-
-## Auth (fail-closed em todos os modos)
-
-- **`token` (default)**: exige `PANEL_TOKEN`. Rotas protegidas respondem `401` (JSON/API)
-  ou `302 → /login?next=...` (páginas). `GET/POST /login` (ou `/painel/login`) é servido
-  pelo próprio painel; o POST valida o token em tempo constante e seta cookie
-  `HttpOnly; SameSite=Lax` (valor derivado do token, nunca o token cru).
-  `Authorization: Bearer <token>` libera acesso programático.
-- **`hermes`**: mantém o gate pela sessão do webapp do Hermes (`$PAINEL_WEBAPP_URL` +
-  `$PAINEL_WEBAPP_AUTH_PATH`), com cache e fail-closed se o webapp não responder. É o
-  modo do deploy ao vivo atrás do Caddy.
-- **`none`**: sem autenticação — **somente explícito** (`PANEL_AUTH=none`), com aviso no
-  stderr; use só em localhost/rede confiável.
-
-Config inválida (`PANEL_AUTH` desconhecido, `token` sem `PANEL_TOKEN`, porta inválida):
-o servidor **não inicia** e imprime a lista de erros (exit 2).
-
-## Testes
+## Tests
 
 ```bash
 python3 -m unittest test_painel_server -v
 ```
 
-A suíte usa dados reais por default (`~/.hermes/kanban.db`, `~/.hermes/shared/painel-state.json`)
-e podem ser redirecionados por `PANEL_DATA_DIR`/`PANEL_KANBAN_DB`/`PANEL_STATE_FILE`.
-Testes que dependem de item "em andamento" no estado ao vivo são pulados quando não há atividade;
-o modo demo (`DemoModeTest`, com `examples/demo/`) exercita o render completo sem Hermes.
+The suite is stdlib-only `unittest`. Tests that depend on live Hermes data are
+skipped when absent; `DemoModeTest` exercises the full render from
+`examples/demo/` without Hermes. To point the suite at a scratch directory:
 
-## Fontes de dados
+```bash
+PANEL_DATA_DIR=/tmp/agent-ops-panel-test python3 -m unittest test_painel_server
+```
 
-- `kanban.db` (sqlite): cards/projetos/comentários/eventos.
-- `shared/painel-state.json`: snapshot do agente (gateway, quota, saúde, custos, delegations).
-- `shared/painel-queue.jsonl`: fila de refinamento.
-- `external_agents.json`: eventos de agentes externos (ingest via `POST /api/agents/events`).
-- Webapp do Hermes: sessão (auth) e `/api/health`.
-- Hardware local: sampler de CPU/RAM/disco.
+## License
 
-## Roadmap
+[MIT](LICENSE) © 2026 Marcelino Sandroni
 
-- Fase 3: docs de deploy (systemd/Caddy/Docker), adaptações por agente (OpenCode, Claude Code,
-  Codex), screenshot do demo e publicação do repositório.
+---
+
+## PT-BR: resumo
+
+**Agent Ops Panel** é um dashboard de ops em página única para agentes de
+código (Hermes, OpenCode, Claude Code, Codex e outros): trilha de tarefas em
+andamento com progresso e passos, kanban, fila de aprovações humanas
+(bloqueios e recomendações), subagentes, saúde de serviços, quota, hardware e
+um ingest genérico de agentes externos. É **um único processo Python, só
+stdlib** — sem `pip install`, sem build, sem banco externo.
+
+### Começar em 1 comando (modo demo)
+
+```bash
+git clone https://github.com/marcelinosandroni/agent-ops-panel.git
+cd agent-ops-panel
+PANEL_AUTH=none PANEL_DEMO=1 PANEL_PORT=8766 python3 painel_server.py
+# abra http://127.0.0.1:8766/painel/
+```
+
+### Produção (auth por token, fail-closed)
+
+```bash
+export PANEL_AUTH=token PANEL_TOKEN="$(openssl rand -hex 24)"
+export PANEL_HOST=127.0.0.1 PANEL_PORT=8766
+export PANEL_DATA_DIR="$HOME/.local/share/agent-ops-panel"
+python3 painel_server.py
+```
+
+Sem `PANEL_TOKEN` o servidor **não inicia** (exit 2). Não use
+`PANEL_AUTH=none` exposto na internet: coloque atrás de Caddy/HTTPS
+([`examples/Caddyfile.snippet`](examples/Caddyfile.snippet)) com bind em
+`127.0.0.1`.
+
+### Agentes externos
+
+`POST /api/agents/events` (ou `scripts/report.sh`) com `agent`, `task_id`,
+`status` (`running|done|blocked|needs_input|waiting`), `progress`, `note` e
+`url`. Exemplos prontos em [`examples/agents/`](examples/agents/):
+`claude-code/` (hooks `PreToolUse`/`Stop`), `opencode/` (wrapper shell) e
+`codex/` (`AGENTS.md` + wrapper).
+
+### Deploy e testes
+
+Docker (`Dockerfile`), compose (`docker-compose.yml`), unit systemd de usuário
+(`examples/agent-ops-panel.service`) e Caddy
+(`examples/Caddyfile.snippet`). Testes:
+`python3 -m unittest test_painel_server -v`. Licença: MIT.

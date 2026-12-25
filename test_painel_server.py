@@ -2932,7 +2932,7 @@ class PainelServerTest(unittest.TestCase):
     def test_codigo_sem_caminho_fixo_do_host(self):
         with open(ps.__file__, encoding="utf-8") as fh:
             src = fh.read()
-        self.assertNotIn("/home/ec2-user", src)
+        self.assertNotIn("/home/", src)
         self.assertNotIn("ec2-user", src)
         self.assertEqual(ps.AUTH_MODES, ("token", "hermes", "none"))
         self.assertEqual(ps.LOGIN_PATH, "/login")

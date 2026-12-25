@@ -1,0 +1,39 @@
+# Agent Ops Panel — docker compose
+#
+# Production (token auth, fail-closed):
+#   export PANEL_TOKEN=$(openssl rand -hex 24)
+#   docker compose up -d
+#   open http://127.0.0.1:8766/painel/  (enter the token at /login)
+#
+# Demo (synthetic data, no auth — localhost only):
+#   PANEL_AUTH=none PANEL_DEMO=1 docker compose up -d
+#
+# NOTE: PANEL_AUTH=none disables authentication. Do not expose it publicly.
+services:
+  agent-ops-panel:
+    build: .
+    image: agent-ops-panel:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8766:8766"
+    environment:
+      PANEL_HOST: 0.0.0.0
+      PANEL_PORT: "8766"
+      PANEL_DATA_DIR: /data
+      PANEL_AUTH: ${PANEL_AUTH:-token}
+      PANEL_TOKEN: ${PANEL_TOKEN:-}
+      PANEL_DEMO: ${PANEL_DEMO:-}
+      PANEL_AGENTS_TTL: ${PANEL_AGENTS_TTL:-86400}
+      PANEL_AGENTS_FILE: /data/external_agents.json
+      PAINEL_HEALTH_TARGETS: ${PAINEL_HEALTH_TARGETS:-}
+    volumes:
+      - panel-data:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 8766), 3); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  panel-data:

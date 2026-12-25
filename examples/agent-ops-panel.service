@@ -1,0 +1,40 @@
+# systemd USER unit for Agent Ops Panel.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp examples/agent-ops-panel.service ~/.config/systemd/user/
+#   # edit WorkingDirectory / ExecStart and create the env file:
+#   install -m 600 /dev/null ~/.config/agent-ops-panel.env
+#   # write into ~/.config/agent-ops-panel.env:
+#   #   PANEL_HOST=127.0.0.1
+#   #   PANEL_PORT=8766
+#   #   PANEL_AUTH=token
+#   #   PANEL_TOKEN=<output of: openssl rand -hex 24>
+#   #   PANEL_DATA_DIR=%h/.local/share/agent-ops-panel
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agent-ops-panel.service
+#   systemctl --user status agent-ops-panel.service
+#
+# Keep it running without an active login session:
+#   loginctl enable-linger "$USER"
+
+[Unit]
+Description=Agent Ops Panel (ops dashboard for AI agents)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-ops-panel
+EnvironmentFile=-%h/.config/agent-ops-panel.env
+ExecStart=/usr/bin/python3 %h/agent-ops-panel/painel_server.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/agent-ops-panel /tmp
+
+[Install]
+WantedBy=default.target
